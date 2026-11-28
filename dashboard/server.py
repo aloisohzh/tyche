@@ -55,7 +55,7 @@ from tyche.market_calendar import (
     strategy_for,
 )
 from tyche.pipeline import rules_hash  # noqa: E402
-from tyche.trade_risk import _aggregate, compute_expectancy  # noqa: E402
+from tyche.trade_risk import aggregate_trades, compute_expectancy  # noqa: E402
 from tyche.watchlist import Watchlist  # noqa: E402
 
 
@@ -81,6 +81,8 @@ ETF_SYMBOLS = set(SLEEVE_BY_SYMBOL)  # v0.1 universe is all ETFs
 SCALP_CFG = yaml.safe_load((ROOT / "config" / "scalp.yaml").read_text())
 SCALP_SYMBOLS = set(SCALP_CFG.get("symbols", []))
 SCALP_TICKERS = {s.removeprefix("US.") for s in SCALP_SYMBOLS}
+# NVDA's 19 Nov PB-004 fills still belong to that card after NVDA moved to the tactical lane.
+SCALP_SCORE_SYMBOLS = SCALP_SYMBOLS | {"US.NVDA"}
 # Scalp symbols are not in the rotation universe; attribute them to their own sleeve.
 SLEEVE_MAP = {**SLEEVE_BY_SYMBOL, **{s: "intraday" for s in SCALP_SYMBOLS}}
 
@@ -109,9 +111,9 @@ SYMBOL_STRATEGY = _symbol_strategy_map()
 
 
 def closed_trade_strategy(trade: dict) -> str | None:
-    """Playbook id for a finished trade: an option on a tactical name is PB-003, otherwise by symbol."""
+    """Playbook id for a finished trade, preferring the strategy that owned its entry lot."""
     symbol = str(trade.get("symbol") or "")
-    sid = SYMBOL_STRATEGY.get(symbol)
+    sid = trade.get("strategy_id") or SYMBOL_STRATEGY.get(symbol)
     if sid is None and trade.get("sleeve") == "intraday":
         sid = "PB-004"
     if sid == "PB-002" and _is_option_symbol(symbol):
@@ -135,7 +137,9 @@ def playbook_scores(closed: list, strategies_view) -> list[dict]:
     """One score row per strategy the desk knows (PB-001 ...), in the order of Strategies in play.
 
     Finished trades are attributed by closed_trade_strategy(); one that matches no strategy gets its own
-    row so the table always adds up to the total. Same maths as the sleeve scores (trade_risk._aggregate).
+    row so the table always adds up to the total. A manual PB-004 trade outside the configured scalp
+    universe keeps its entry ownership but gets a separate row, so it cannot flatter the live scalp card.
+    Same maths as the sleeve scores (trade_risk.aggregate_trades).
     """
     switches, reasons = {}, {}
     if isinstance(strategies_view, dict):
@@ -145,20 +149,24 @@ def playbook_scores(closed: list, strategies_view) -> list[dict]:
     backtests = latest_backtests()
     groups: dict[str | None, list] = {}
     for trade in closed:
-        groups.setdefault(closed_trade_strategy(trade.model_dump()), []).append(trade)
+        sid = closed_trade_strategy(trade.model_dump())
+        if sid == "PB-004" and trade.symbol not in SCALP_SCORE_SYMBOLS:
+            sid = "PB-004:manual"
+        groups.setdefault(sid, []).append(trade)
     ids = list(STRATEGY_META) + sorted(k for k in groups if k and k not in STRATEGY_META)
+    labels = {**STRATEGY_LABELS, "PB-004:manual": "PB-004 manual (outside configured scalp)"}
     rows = []
     for sid in ids:
-        agg = _aggregate(groups.get(sid, []), sid)
+        agg = aggregate_trades(groups.get(sid, []), sid)
         rows.append({
-            "id": sid, "name": STRATEGY_LABELS.get(sid, sid), "enabled": switches.get(sid),
+            "id": sid, "name": labels.get(sid, sid), "enabled": switches.get(sid),
             "reason": reasons.get(sid), "backtest": backtests.get(sid),
             "closed_n": agg.closed_n, "win_rate": agg.win_rate, "avg_win_r": agg.avg_win_r,
             "avg_loss_r": agg.avg_loss_r, "expectancy_r": agg.expectancy_r,
             "expectancy_pct": agg.expectancy_pct, "pnl_net": agg.pnl_net,
         })
     if groups.get(None):
-        agg = _aggregate(groups[None], "none")
+        agg = aggregate_trades(groups[None], "none")
         rows.append({
             "id": None, "name": "Not linked to a strategy", "enabled": None,
             "closed_n": agg.closed_n, "win_rate": agg.win_rate, "avg_win_r": agg.avg_win_r,
@@ -866,6 +874,45 @@ def build_orders(events: list[dict], validation: dict) -> list[dict]:
         orders.append(row)
         if isinstance(request_id, str) and request_id:
             by_request.setdefault(request_id, []).append((row, p))
+    for ev in events:
+        if ev["type"] != "order.submitted" or ev["payload"].get("source") != "broker order list":
+            continue
+        p = ev["payload"]
+        request_id = p.get("request_id")
+        if not request_id or any(o["request_id"] == request_id for o in orders):
+            continue
+        reason = "Broker receipt recovered by sync-receipts"
+        orders.append({
+            "remark": request_id,
+            "symbol": p.get("symbol") or "",
+            "side": p.get("side") or "",
+            "quantity": _payload_qty(p),
+            "account": "",
+            "purpose": p.get("purpose"),
+            "requested_ts": ev["ts"],
+            "submitted_ts": None,
+            "order_id": None,
+            "limit_price": p.get("limit_price"),
+            "order_type": p.get("order_type", "limit"),
+            "supersedes": None,
+            "note": None,
+            "status": "requested",
+            "fill_price": None,
+            "fill_qty": None,
+            "events": [],
+            "strategy_id": p.get("strategy_id"),
+            "strategy": strategy_label(p.get("strategy_id"), reason),
+            "intent": order_intent(dict(p)),
+            "reason": reason,
+            "authorization": "manual",
+            "authorization_note": "broker receipt; no matching request row",
+            "request_id": request_id,
+            "stop_price": p.get("stop_price"),
+            "target": p.get("target"),
+            "max_loss": _max_loss(p.get("side"), p.get("quantity"), p.get("limit_price"), p.get("stop_price")),
+            "setup_id": p.get("setup_id"),
+            "conflict": False,
+        })
     for ev in events:
         if ev["type"] != "order.submitted":
             continue
@@ -1625,13 +1672,87 @@ def cloud_orders(runs: list[dict]) -> list[dict]:
     return out
 
 
+def _nav_date(value: str) -> str:
+    """Trading date for a reading. A New York close can fall on the next UTC day."""
+    text = str(value)
+    if len(text) == 10:
+        return text
+    try:
+        moment = datetime.fromisoformat(text)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return moment.astimezone(ET).date().isoformat()
+    except (TypeError, ValueError):
+        return text[:10]
+
+
+def reconcile_snapshots(events: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for ev in events:
+        if ev.get("type") != "eod.reconcile":
+            continue
+        payload = ev.get("payload") or {}
+        try:
+            nav = float(payload["nav"])
+            cash = float(payload["cash"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        positions = []
+        for row in payload.get("positions") or []:
+            if not isinstance(row, dict) or not row.get("symbol"):
+                continue
+            positions.append(_position_row(
+                str(row["symbol"]), "", row.get("quantity"), row.get("avg_cost"),
+                row.get("last_price"), row.get("market_value"), nav,
+            ))
+        gross = round(sum(p["market_value"] for p in positions), 2)
+        out.append({
+            "account": mask_id(str(payload.get("account") or "")),
+            "cash": cash,
+            "order_hold": 0.0,
+            "broker_total_asset": nav,
+            "nav": nav,
+            "gross_exposure": gross,
+            "gross_weight": gross / nav if nav else 0,
+            "cash_weight": cash / nav if nav else 0,
+            "positions": positions,
+            "as_of": str(ev["ts"]),
+            "date": str(payload.get("date") or _nav_date(str(ev["ts"]))),
+            "source": "journal eod.reconcile (verified close)",
+            "live": False,
+            "reconciled": True,
+            "reconcile_ok": bool(payload.get("reconcile_ok")),
+            "reconcile_residual": payload.get("residual"),
+            "evidence_limits": payload.get("evidence_limits"),
+        })
+    return sorted(out, key=lambda snap: snap["as_of"])
+
+
+def select_snapshot(live_snap: dict | None, capture: dict | None, reconciles: list[dict]) -> dict | None:
+    if live_snap:
+        return live_snap
+    verified = [snap for snap in reconciles if snap.get("reconcile_ok")]
+    if verified:
+        latest = verified[-1]
+        if not capture or latest["date"] >= _nav_date(str(capture.get("as_of") or "")):
+            return latest
+    return capture
+
+
 def _dedupe_marks(series: list[dict]) -> list[dict]:
     series = sorted(series, key=lambda m: m["ts"])
     deduped: list[dict] = []
     for mark in series:
-        if deduped and deduped[-1]["nav"] == mark["nav"] and deduped[-1]["as_of"] == mark["as_of"]:
+        same_day = deduped and deduped[-1]["as_of"] == mark["as_of"]
+        same_value = deduped and round(float(deduped[-1]["nav"]), 2) == round(float(mark["nav"]), 2)
+        if same_day and same_value:
             deduped[-1]["count"] = deduped[-1].get("count", 1) + 1
             deduped[-1]["ts"] = mark["ts"]
+            if str(mark.get("source", "")).startswith("cloud:") and not str(
+                deduped[-1].get("source", "")
+            ).startswith("cloud:"):
+                deduped[-1]["source"] = mark["source"]
+                deduped[-1]["nav"] = mark["nav"]
         else:
             deduped.append(dict(mark))
     return deduped
@@ -1701,7 +1822,18 @@ def _capture_names(directory: Path) -> dict[str, str]:
     if not path.is_file():
         return names
     try:
-        for pos in json.loads(path.read_text(encoding="utf-8")).get("data", {}).get("positions", []):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return names
+        data = payload.get("data") or {}
+        if not isinstance(data, dict):
+            return names
+        positions = data.get("positions") or []
+        if not isinstance(positions, list):
+            return names
+        for pos in positions:
+            if not isinstance(pos, dict):
+                continue
             symbol = str(pos.get("symbol") or "")
             if symbol and not symbol.startswith("US."):
                 symbol = "US." + symbol
@@ -1714,7 +1846,7 @@ def _capture_names(directory: Path) -> dict[str, str]:
 
 def _position_row(symbol: str, name: str, quantity, avg_cost, last_price, market_value, nav: float) -> dict:
     qty = float(quantity or 0)
-    cost = float(avg_cost or 0) * qty
+    cost = float(avg_cost or 0) * qty * (100 if _is_option_symbol(symbol) else 1)
     mv = float(market_value if market_value is not None else (last_price or 0) * qty)
     return {
         "symbol": symbol,
@@ -1786,14 +1918,25 @@ def _load_capture(directory: Path) -> dict | None:
     if not (cash_path.is_file() and pos_path.is_file()):
         return None
     try:
-        cash_data = json.loads(cash_path.read_text(encoding="utf-8")).get("data", {})
-        raw_positions = json.loads(pos_path.read_text(encoding="utf-8")).get("data", {}).get("positions", [])
+        cash_payload = json.loads(cash_path.read_text(encoding="utf-8"))
+        position_payload = json.loads(pos_path.read_text(encoding="utf-8"))
+        if not isinstance(cash_payload, dict) or not isinstance(position_payload, dict):
+            return None
+        cash_data = cash_payload.get("data") or {}
+        position_data = position_payload.get("data") or {}
+        if not isinstance(position_data, dict):
+            return None
+        raw_positions = position_data.get("positions") or []
     except (json.JSONDecodeError, OSError, KeyError):
+        return None
+    if not isinstance(cash_data, dict) or not isinstance(raw_positions, list):
         return None
     balance = float(cash_data.get("balance") or 0)
     hold = float(cash_data.get("hold") or 0)
     positions = []
     for pos in raw_positions:
+        if not isinstance(pos, dict):
+            continue
         symbol = str(pos.get("symbol") or "")
         if symbol and not symbol.startswith("US."):
             symbol = "US." + symbol
@@ -2033,7 +2176,7 @@ def build_state() -> dict:
     capture = broker_capture()
     # Precedence, not recency: the challenge feed stays primary and the local
     # drill snapshot is only a fallback.
-    snapshot = live_snap or capture or cloud or drill_snapshot
+    snapshot = select_snapshot(live_snap, capture, reconcile_snapshots(EVENTS)) or cloud or drill_snapshot
     snapshot_positions = list((snapshot or {}).get("positions") or [])
     snapshots: dict[str, dict] = {}
     for snap in (snapshot, live_snap, capture, cloud, drill_snapshot):
@@ -2074,9 +2217,14 @@ def build_state() -> dict:
     for snap in (capture, live_snap):
         if snap:
             marks.setdefault(snap["account"], []).append(
-                {"ts": snap["as_of"], "as_of": str(snap["as_of"])[:10], "nav": snap["nav"],
+                {"ts": snap["as_of"], "as_of": _nav_date(snap["as_of"]), "nav": snap["nav"],
                  "source": snap.get("source") or "broker capture"}
             )
+    for snap in reconcile_snapshots(EVENTS):
+        series = [mark for mark in marks.get(snap["account"], []) if mark.get("as_of") != snap["date"]]
+        series.append({"ts": snap["as_of"], "as_of": snap["date"], "nav": snap["nav"],
+                       "source": snap["source"]})
+        marks[snap["account"]] = series
     marks = {a: _dedupe_marks(m) for a, m in marks.items() if not a.startswith("${")}
     journal_acct = next((a for a in plans if not a.startswith("SIM-")), None)
     primary = snapshot["account"] if snapshot else journal_acct

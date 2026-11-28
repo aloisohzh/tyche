@@ -85,6 +85,35 @@ def test_order_row_uses_the_journal_cancellation_without_broker_validation(srv):
     assert [event["hash"] for event in orders[0]["events"]] == ["a" * 64, "b" * 64, "c" * 64]
 
 
+def test_position_row_applies_the_option_contract_multiplier(srv):
+    row = srv._position_row("US.NVDA261218C150000", "NVDA CALL", 1, 9.12, 12.45, 1245, 100000)
+    assert row["pl"] == 333.0
+    assert row["pl_pct"] == pytest.approx(333.0 / 912.0)
+
+
+def test_broker_only_receipt_does_not_hijack_an_older_request(srv):
+    events = [
+        {"ts": "2026-11-25T14:39:23+00:00", "type": "order.requested", "hash": "a" * 64,
+         "payload": {"request_id": "old-exit", "symbol": "US.NVDA", "side": "sell",
+                     "quantity": 66, "limit_price": 156.0}},
+        {"ts": "2026-11-27T12:55:40+00:00", "type": "order.submitted", "hash": "b" * 64,
+         "payload": {"request_id": "tyche-exit-20261127-nvda-winners", "order_id": "3127199",
+                     "symbol": "US.NVDA", "side": "sell", "quantity": 66, "limit_price": 153.22,
+                     "strategy_id": "operator-exit", "source": "broker order list"}},
+        {"ts": "2026-11-27T12:55:41+00:00", "type": "order.filled", "hash": "c" * 64,
+         "payload": {"request_id": "tyche-exit-20261127-nvda-winners", "order_id": "3127199",
+                     "symbol": "US.NVDA", "side": "sell", "quantity": 66, "price": 153.484,
+                     "strategy_id": "operator-exit", "source": "broker order list"}},
+    ]
+    orders = srv.build_orders(events, {"fills": {}, "cancelled": {}})
+    old = next(o for o in orders if o["request_id"] == "old-exit")
+    receipt = next(o for o in orders if o["request_id"] == "tyche-exit-20261127-nvda-winners")
+    assert len(orders) == 2
+    assert old["status"] == "requested" and old["order_id"] is None
+    assert receipt["status"] == "filled" and receipt["order_id"] == "3127199"
+    assert receipt["limit_price"] == 153.22 and receipt["fill_price"] == 153.484
+
+
 def test_arm_fresh_envelope(srv, desk):
     out = srv.arm_envelope({"max_orders": 2, "note": "test batch", "orders": LINES})
     assert out["ok"] and out["armed"]

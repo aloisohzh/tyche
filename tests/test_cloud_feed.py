@@ -148,6 +148,23 @@ def test_nav_marks_series_and_dedupe(srv, feed_env):
     assert series[0]["source"] == "cloud:2026-11-18-a"
 
 
+def test_overnight_capture_uses_new_york_day_and_merges_rounded_close(srv):
+    capture_time = "2026-11-26T02:52:32.556278Z"
+    series = srv._dedupe_marks([
+        {"ts": "2026-11-26T02:52:32.556278+00:00", "as_of": "2026-11-25",
+         "nav": 99284.76800000001, "source": "cloud:2026-11-25-eod"},
+        {"ts": capture_time, "as_of": srv._nav_date(capture_time), "nav": 99284.77,
+         "source": "broker capture capture-live"},
+    ])
+    assert srv._nav_date(capture_time) == "2026-11-25"
+    assert srv._nav_date("2026-11-25") == "2026-11-25"
+    assert len(series) == 1
+    assert series[0]["as_of"] == "2026-11-25"
+    assert series[0]["nav"] == 99284.76800000001
+    assert series[0]["source"] == "cloud:2026-11-25-eod"
+    assert series[0]["count"] == 2
+
+
 def test_run_order_uses_broker_timestamps(srv, feed_env):
     # git checkout resets mtimes; the newer broker update_time must win.
     make_bundle(feed_env, "2026-11-18-zname", nav=100000.0, cash=100000.0, positions=[], mtime=5000,
@@ -269,20 +286,64 @@ def test_card_view_carries_the_end_date():
     assert mod.card_view({"id": "d", "metadata": {}})["ends"] is None
 
 
+def test_empty_broker_positions_do_not_break_capture_names(srv, tmp_path):
+    (tmp_path / "positions.json").write_text('{"data":{"positions":null}}', encoding="utf-8")
+    assert srv._capture_names(tmp_path) == {}
+
+
+def test_empty_broker_positions_do_not_break_capture_load(srv, tmp_path):
+    (tmp_path / "cash.json").write_text(
+        '{"data":{"balance":100,"hold":0,"total_asset":100}}', encoding="utf-8")
+    (tmp_path / "positions.json").write_text('{"data":{"positions":null}}', encoding="utf-8")
+    snap = srv._load_capture(tmp_path)
+    assert snap["positions"] == []
+    assert snap["nav"] == 100
+
+
+def test_reconciled_close_overrides_incomplete_same_day_capture(srv):
+    event = {
+        "ts": "2026-11-27T18:13:10.622436+00:00",
+        "type": "eod.reconcile",
+        "payload": {
+            "account": "***598", "date": "2026-11-27", "nav": 99740.833, "cash": 89977.833,
+            "reconcile_ok": True, "residual": -0.996,
+            "positions": [{"symbol": "US.KO", "quantity": 100, "avg_cost": 98.195,
+                           "last_price": 97.63, "market_value": 9763.0}],
+        },
+    }
+    reconciles = srv.reconcile_snapshots([event])
+    close = reconciles[0]
+    assert close["nav"] == 99740.833 and close["cash"] == 89977.833
+    assert close["positions"][0]["symbol"] == "US.KO"
+    assert close["positions"][0]["quantity"] == 100
+    capture = {"account": "***598", "as_of": "2026-11-27T18:20:17Z", "nav": 99737.83}
+    assert srv.select_snapshot(None, capture, reconciles) is close
+    next_day = {"account": "***598", "as_of": "2026-11-28T14:30:00Z", "nav": 100000.0}
+    assert srv.select_snapshot(None, next_day, reconciles) is next_day
+    live = {"account": "***598", "as_of": "2026-11-28T14:31:00Z", "nav": 100001.0}
+    assert srv.select_snapshot(live, next_day, reconciles) is live
+
+
 def test_score_table_has_one_row_per_strategy(srv):
     from tyche.trade_risk import ClosedTrade
     trade = ClosedTrade(symbol="US.SPY", sleeve="equity", quantity=1, entry_price=100, exit_price=102,
                         pnl_gross=2, fees=0.5, pnl_net=1.5, realized_r=1.0, entry_ts="t0", exit_ts="t1")
     orphan = trade.model_copy(update={"symbol": "US.ZZZZ", "sleeve": "zzz"})
+    configured = trade.model_copy(update={"symbol": "US.NVDA", "sleeve": "intraday", "strategy_id": "PB-004"})
+    legacy = trade.model_copy(update={"symbol": "US.NVDA", "sleeve": "other", "strategy_id": "PB-004"})
+    manual = trade.model_copy(update={"symbol": "US.BABA", "sleeve": "other", "strategy_id": "PB-004"})
     view = {"strategies": [{"strategy_id": "PB-001", "enabled": True}, {"strategy_id": "PB-004", "enabled": False}]}
-    rows = srv.playbook_scores([trade, orphan], view)
+    rows = srv.playbook_scores([trade, orphan, configured, legacy, manual], view)
     ids = [r["id"] for r in rows]
     assert ids[: len(srv.STRATEGY_META)] == list(srv.STRATEGY_META)
     by_id = {r["id"]: r for r in rows}
     assert by_id["PB-001"]["enabled"] is True and by_id["PB-004"]["enabled"] is False
-    assert sum(r["closed_n"] for r in rows) == 2  # the rows add up to the total
+    assert sum(r["closed_n"] for r in rows) == 5  # the rows add up to the total
     assert by_id[None]["name"] == "Not linked to a strategy"
     assert by_id[srv.closed_trade_strategy(trade.model_dump())]["closed_n"] >= 1
+    assert by_id["PB-004"]["closed_n"] == 2
+    assert by_id["PB-004:manual"]["closed_n"] == 1
+    assert srv.closed_trade_strategy(manual.model_dump()) == "PB-004"
 
 
 def test_a_hand_written_order_row_cannot_stop_the_feed(srv):

@@ -66,6 +66,60 @@ function rows(payload: Json): Json[] {
   return Array.isArray(list) ? list.filter((r): r is Json => typeof r === "object" && r !== null) : [];
 }
 
+function navDate(value: unknown): string {
+  const text = String(value ?? "");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  const zoned = /(?:Z|[+-]\d{2}:\d{2})$/i.test(text);
+  const moment = new Date(zoned ? text : text + "Z");
+  if (Number.isNaN(moment.getTime())) return text.slice(0, 10);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(moment);
+  const part = (type: string) => parts.find((p) => p.type === type)?.value || "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+function sameCents(a: unknown, b: unknown): boolean {
+  const left = Number(a);
+  const right = Number(b);
+  return Number.isFinite(left) && Number.isFinite(right) && left.toFixed(2) === right.toFixed(2);
+}
+
+// The public feed can still contain the broker capture stamped after midnight UTC. Clean that read
+// on the server too, so a newly published desk does not depend on a same-minute repository push.
+function dedupeNavMarks(state: Json): void {
+  const raw = state.nav_marks;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const series = raw as Record<string, unknown>;
+  for (const [account, value] of Object.entries(series)) {
+    if (!Array.isArray(value)) continue;
+    const ordered = value.filter((m): m is Json => typeof m === "object" && m !== null)
+      .map((m) => ({
+        ...m,
+        as_of: String(m.source || "").startsWith("cloud:")
+          ? navDate(m.as_of)
+          : navDate(m.ts ?? m.as_of),
+      }))
+      .sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
+    const merged: Json[] = [];
+    for (const mark of ordered) {
+      const previous = merged[merged.length - 1];
+      if (previous && previous.as_of === mark.as_of && sameCents(previous.nav, mark.nav)) {
+        previous.count = Number(previous.count || 1) + 1;
+        previous.ts = mark.ts;
+        if (String(mark.source || "").startsWith("cloud:") &&
+            !String(previous.source || "").startsWith("cloud:")) {
+          previous.source = mark.source;
+          previous.nav = mark.nav;
+        }
+      } else {
+        merged.push(mark);
+      }
+    }
+    series[account] = merged;
+  }
+}
+
 // Mirrors scripts/cloud_api.py card_view(): cadence and status, never prompt, mounts or secrets.
 function cardView(d: Json): Json {
   const schedule = (d.schedule as Json) || {};
@@ -132,6 +186,7 @@ async function handleState(): Promise<Response> {
   } catch {
     return json({ error: "state_unavailable" }, 502);
   }
+  dedupeNavMarks(base);
   // state.json is a published snapshot, but a strategy switch is something the operator just moved:
   // overlay the live switch file so the console cannot show a stale answer for a fresh decision.
   try {

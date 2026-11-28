@@ -25,6 +25,7 @@ PROVISIONAL_BELOW_N = 30
 class ClosedTrade(BaseModel):
     symbol: str
     sleeve: str
+    strategy_id: str | None = None
     quantity: int
     multiplier: int = 1
     entry_price: float
@@ -57,6 +58,7 @@ class SleeveExpectancy(BaseModel):
 class OpenLot(BaseModel):
     symbol: str
     sleeve: str
+    strategy_id: str | None = None
     quantity: int
     multiplier: int = 1
     entry_price: float
@@ -87,8 +89,11 @@ class ExpectancyReport(BaseModel):
 
 class _Lot:
     def __init__(self, qty: int, price: float, stop: float | None, planned_distance: float | None,
-                 nav: float | None, ts: str, fee: float, multiplier: int = 1) -> None:
+                 nav: float | None, ts: str, fee: float, multiplier: int = 1,
+                 strategy_id: str | None = None, sleeve: str = "other") -> None:
         self.multiplier = multiplier
+        self.strategy_id = strategy_id
+        self.sleeve = sleeve
         self.qty = qty
         self.price = price
         self.stop = stop
@@ -111,23 +116,53 @@ def _normalize(symbol: str, sleeves: dict[str, str]) -> str:
     return symbol
 
 
-def _plan_stops(events: list[dict[str, Any]]) -> list[tuple[str, float | None, dict[str, dict[str, float]]]]:
-    """(ts, nav, symbol -> {stop, planned distance}) per plan.created event."""
-    plans = []
-    for event in events:
-        if event.get("type") != "plan.created":
+def _request_strategies(events: list[dict[str, Any]]) -> dict[str, str]:
+    strategies: dict[str, str | None] = {}
+    for event in sorted(events, key=lambda e: e.get("ts", "")):
+        payload = event.get("payload", {})
+        request_id = payload.get("request_id")
+        strategy_id = payload.get("strategy_id")
+        if not request_id or not strategy_id or strategy_id.startswith("operator-"):
             continue
-        plan = event.get("payload", {}).get("plan", {})
-        stops: dict[str, dict[str, float]] = {}
-        for order in plan.get("orders", []):
-            intent = order.get("intent", {})
+        if request_id in strategies and strategies[request_id] != strategy_id:
+            strategies[request_id] = None
+        else:
+            strategies[request_id] = strategy_id
+    return {request_id: strategy_id for request_id, strategy_id in strategies.items()
+            if strategy_id is not None}
+
+
+def _plan_stops(events: list[dict[str, Any]]) -> list[
+        tuple[str, float | None, dict[str, dict[str, float | None]]]]:
+    """(ts, nav, symbol -> {stop, planned distance}) from plans and armed requests."""
+    plans = []
+    for event in sorted(events, key=lambda e: e.get("ts", "")):
+        payload = event.get("payload", {})
+        stops: dict[str, dict[str, float | None]] = {}
+        if event.get("type") == "plan.created":
+            plan = payload.get("plan", {})
+            nav = plan.get("nav")
+            intents = [order.get("intent", {}) for order in plan.get("orders", [])]
+        elif event.get("type") == "order.requested":
+            nav = payload.get("nav")
+            setup = payload.get("protected_setup") or {}
+            intents = [{
+                **payload,
+                "stop_price": payload.get("stop_price") or setup.get("stop"),
+                "limit_price": payload.get("limit_price") or setup.get("entry_high"),
+            }]
+        else:
+            continue
+        for intent in intents:
+            if intent.get("side") != "buy":
+                continue
             stop = intent.get("stop_price")
-            if intent.get("side") == "buy" and stop:
-                stops[intent["symbol"]] = {
-                    "stop": float(stop),
-                    "distance": float(intent["limit_price"]) - float(stop),
-                }
-        plans.append((event.get("ts", ""), plan.get("nav"), stops))
+            limit = intent.get("limit_price")
+            stops[intent["symbol"]] = {
+                "stop": float(stop) if stop else None,
+                "distance": float(limit) - float(stop) if stop and limit else None,
+            }
+        plans.append((event.get("ts", ""), nav, stops))
     return plans
 
 
@@ -136,14 +171,15 @@ def _stop_for(symbol: str, ts: str, plans: list) -> tuple[float | None, float | 
     for plan_ts, plan_nav, stops in plans:
         if plan_ts > ts:
             break
-        nav = plan_nav
+        if plan_nav is not None:
+            nav = plan_nav
         if symbol in stops:
             stop = stops[symbol]["stop"]
             distance = stops[symbol]["distance"]
     return stop, distance, nav
 
 
-def _aggregate(trades: list[ClosedTrade], sleeve: str) -> SleeveExpectancy:
+def aggregate_trades(trades: list[ClosedTrade], sleeve: str) -> SleeveExpectancy:
     out = SleeveExpectancy(sleeve=sleeve)
     out.closed_n = len(trades)
     out.pnl_net = round(sum(t.pnl_net for t in trades), 4)
@@ -175,6 +211,14 @@ def compute_expectancy(
     sleeve_by_symbol: dict[str, str],
 ) -> ExpectancyReport:
     plans = _plan_stops(events)
+    request_strategies = _request_strategies(events)
+    corrected_fill_times = {
+        str(payload.get("request_id")): str(payload["effective_filled_at"])
+        for event in events
+        if event.get("type") == "order.correction"
+        for payload in [event.get("payload", {})]
+        if payload.get("request_id") and payload.get("effective_filled_at")
+    }
     lots: dict[str, deque[_Lot]] = {}
     closed: list[ClosedTrade] = []
     unattributed = 0
@@ -184,6 +228,7 @@ def compute_expectancy(
             continue
         payload = event.get("payload", {})
         ts = event.get("ts", "")
+        fill_ts = corrected_fill_times.get(str(payload.get("request_id")), ts)
         symbol = _normalize(str(payload.get("symbol", "")), sleeve_by_symbol)
         side = payload.get("side")
         try:
@@ -202,8 +247,9 @@ def compute_expectancy(
         contract = None
         if payload.get("option") or looks_like_option(symbol):
             try:
-                contract = OptionContract.model_validate(payload.get("option"))
                 normalized = symbol if symbol.startswith("US.") else f"US.{symbol}"
+                contract = (OptionContract.model_validate(payload["option"])
+                            if payload.get("option") else OptionContract.from_symbol(normalized))
                 if not contract.matches(normalized):
                     raise ValueError("contract mismatch")
                 symbol = normalized
@@ -213,11 +259,12 @@ def compute_expectancy(
                 continue
         asset_class = "option" if contract else "stock"
         sleeve = sleeve_by_symbol.get(contract.underlying if contract else symbol, "other")
+        strategy_id = payload.get("strategy_id") or request_strategies.get(payload.get("request_id"))
         if side == "buy":
-            stop, distance, nav = _stop_for(symbol, ts, plans)
+            stop, distance, nav = _stop_for(symbol, fill_ts, plans)
             fee = estimate_fees(symbol, "buy", qty, price, asset_class).total
             lots.setdefault(symbol, deque()).append(
-                _Lot(qty, price, stop, distance, nav, ts, fee, multiplier)
+                _Lot(qty, price, stop, distance, nav, fill_ts, fee, multiplier, strategy_id, sleeve)
             )
             continue
         fee_sell = estimate_fees(symbol, "sell", qty, price, asset_class).total
@@ -236,7 +283,8 @@ def compute_expectancy(
             closed.append(
                 ClosedTrade(
                     symbol=symbol,
-                    sleeve=sleeve,
+                    sleeve=lot.sleeve,
+                    strategy_id=lot.strategy_id,
                     quantity=taken,
                     multiplier=lot.multiplier,
                     entry_price=lot.price,
@@ -249,7 +297,7 @@ def compute_expectancy(
                     realized_r=round(pnl_net / initial_risk, 4) if initial_risk else None,
                     realized_pct_nav=round(pnl_net / lot.nav, 6) if lot.nav else None,
                     entry_ts=lot.ts,
-                    exit_ts=ts,
+                    exit_ts=fill_ts,
                 )
             )
             lot.qty -= taken
@@ -267,7 +315,7 @@ def compute_expectancy(
     report.unattributed_fills = unattributed
     report.pnl_net = round(sum(t.pnl_net for t in closed), 4)
     report.fees_total = round(sum(t.fees for t in closed), 4)
-    overall = _aggregate(closed, "all")
+    overall = aggregate_trades(closed, "all")
     report.wins, report.losses = overall.wins, overall.losses
     report.win_rate = overall.win_rate
     report.r_n = overall.r_n
@@ -279,7 +327,7 @@ def compute_expectancy(
     by_sleeve: dict[str, list[ClosedTrade]] = {}
     for trade in closed:
         by_sleeve.setdefault(trade.sleeve, []).append(trade)
-    report.sleeves = [_aggregate(trades, sleeve) for sleeve, trades in sorted(by_sleeve.items())]
+    report.sleeves = [aggregate_trades(trades, sleeve) for sleeve, trades in sorted(by_sleeve.items())]
     report.closed_trades = closed
     for symbol, queue in sorted(lots.items()):
         for lot in queue:
@@ -288,7 +336,8 @@ def compute_expectancy(
             report.open_lots.append(
                 OpenLot(
                     symbol=symbol,
-                    sleeve=sleeve_by_symbol.get(symbol, "other"),
+                    sleeve=lot.sleeve,
+                    strategy_id=lot.strategy_id,
                     quantity=lot.qty,
                     multiplier=lot.multiplier,
                     entry_price=lot.price,

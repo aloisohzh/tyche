@@ -8,7 +8,10 @@ helper that every lock transition calls.
 """
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -75,3 +78,34 @@ def test_hosted_index_carries_the_same_lock_banner() -> None:
     hosted = (ROOT / "desk-site" / "web" / "index.html").read_text(encoding="utf-8")
     assert 'id="admin-locked-text"' in hosted
     assert hosted.index('id="admin-locked"') < hosted.index('id="admin-cards"')
+
+
+def test_close_drawer_restores_focus_before_hiding() -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed, so drawer behavior cannot be executed here")
+    close = re.search(r"function closeDrawer\(\) \{.*?\n\}", APP_JS, re.DOTALL)
+    assert close, "closeDrawer() missing"
+    script = f"""
+const events = [];
+let drawerReturnFocus = {{ isConnected: true, focus() {{ events.push("focus"); }} }};
+const drawer = {{ classList: {{ remove() {{}} }}, setAttribute(name) {{ events.push(name); }} }};
+const backdrop = {{ classList: {{ remove() {{}} }} }};
+function $(id) {{ return id === "#drawer" ? drawer : backdrop; }}
+{close.group(0)}
+closeDrawer();
+console.log(JSON.stringify(events));
+"""
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ["focus", "aria-hidden"]
+
+
+def test_schedule_copy_does_not_call_paused_cards_switched_on() -> None:
+    assert "timer cards are shown" in APP_JS
+    assert "timer cards are switched on" not in APP_JS
+
+
+def test_source_version_matches_the_desk_release() -> None:
+    assert 'const VERSION = "0.17.3"' in APP_JS
+    assert 'id="version-tag">v0.17.3' in INDEX

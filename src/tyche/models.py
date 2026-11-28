@@ -32,7 +32,7 @@ def looks_like_option(symbol: str) -> bool:
 
 
 class OptionContract(BaseModel):
-    """Verified standard-contract metadata, never inferred from premium alone."""
+    """Standard-contract metadata from a canonical symbol or verified payload, never premium alone."""
 
     model_config = ConfigDict(allow_inf_nan=False)
     underlying: str = Field(pattern=r"^US\.[A-Z]+$")
@@ -40,6 +40,19 @@ class OptionContract(BaseModel):
     right: Literal["call", "put"]
     strike: float = Field(gt=0)
     multiplier: Literal[100] = 100
+
+    @classmethod
+    def from_symbol(cls, symbol: str) -> OptionContract:
+        match = OPTION_SYMBOL.fullmatch(symbol)
+        if not match:
+            raise ValueError("not a canonical US option symbol")
+        root, expiry, right, strike = match.groups()
+        return cls(
+            underlying=f"US.{root}",
+            expiry=datetime.strptime(expiry, "%y%m%d").date(),
+            right="call" if right == "C" else "put",
+            strike=int(strike) / 1000,
+        )
 
     def matches(self, symbol: str) -> bool:
         match = OPTION_SYMBOL.fullmatch(symbol)

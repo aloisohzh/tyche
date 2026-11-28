@@ -68,6 +68,26 @@ def test_partial_close_realizes_pro_rata_r_fee_net() -> None:
     assert report.avg_win_r == pytest.approx(win_r, abs=1e-3)
 
 
+def test_order_correction_sets_effective_fill_time() -> None:
+    entry = fill("2026-11-18T14:00:00+00:00", "buy", 100, 100.0)
+    entry["payload"]["request_id"] = "req-buy"
+    exit_fill = fill("2026-11-18T15:00:03+00:00", "sell", 100, 110.0)
+    exit_fill["payload"]["request_id"] = "req-sell"
+    events = [
+        plan_event(),
+        entry,
+        exit_fill,
+        {"ts": "2026-11-18T15:01:00+00:00", "type": "desk.note", "payload": {
+            "request_id": "req-sell", "effective_filled_at": "2026-11-18T15:00:02+00:00"}},
+        {"ts": "2026-11-18T15:02:00+00:00", "type": "order.correction", "payload": {
+            "request_id": "req-sell", "effective_filled_at": "2026-11-18T14:58:48.975Z"}},
+    ]
+    report = compute_expectancy(events, SLEEVES)
+    assert report.closed_n == 1
+    assert report.closed_trades[0].entry_ts == "2026-11-18T14:00:00+00:00"
+    assert report.closed_trades[0].exit_ts == "2026-11-18T14:58:48.975Z"
+
+
 def test_win_and_loss_produce_negative_expectancy_when_symmetric_fees() -> None:
     events = [
         plan_event(),
@@ -129,6 +149,21 @@ def test_no_plan_stop_yields_pct_but_no_r() -> None:
     assert report.expectancy_r is None
     assert report.closed_trades[0].realized_pct_nav is not None
     assert report.closed_trades[0].realized_pct_nav > 0
+
+
+def test_canonical_option_symbol_recovers_an_open_lot() -> None:
+    events = [{"ts": "2026-11-25T14:13:46+00:00", "type": "order.filled", "payload": {
+        "strategy_id": "PB-003", "symbol": "US.NVDA261218C150000", "side": "buy",
+        "quantity": 1, "price": 9.12,
+    }}]
+    report = compute_expectancy(events, {**SLEEVES, "US.NVDA": "equity"})
+    assert report.unattributed_fills == 0
+    assert len(report.open_lots) == 1
+    lot = report.open_lots[0]
+    assert lot.strategy_id == "PB-003" and lot.sleeve == "equity"
+    assert lot.multiplier == 100
+    assert lot.initial_risk_usd == pytest.approx(912.0 + estimate_fees(
+        "US.NVDA261218C150000", "buy", 1, 9.12, "option").total, abs=1e-3)
 
 
 def make_config() -> AppConfig:

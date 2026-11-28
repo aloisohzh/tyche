@@ -39,8 +39,45 @@ const masked = (s) => /^\*\*\*\d{3}$/.test(String(s || ""));
     const accts = [r.body.snapshot && r.body.snapshot.account, r.body.feed && r.body.feed.primary_account, ...Object.keys(r.body.snapshots || {})].filter(Boolean);
     check("state account ids masked", accts.length > 0 && accts.every(masked), accts.join(","));
     check("state no bearer token", !/Bearer\s+[A-Za-z0-9._-]{10,}/.test(r.text));
+    const close = Object.values(r.body.nav_marks || {}).flat()
+      .filter((m) => Number(m.nav).toFixed(2) === "99284.77");
+    check("state serves one 25 Nov close", close.length === 1 && close[0].as_of === "2026-11-25"
+      && close[0].count === 2 && close[0].source === "cloud:2026-11-25-eod",
+      close.map((m) => `${m.as_of}:${m.count}:${m.source}`).join(" | "));
   } else {
     check("state reachable (GitHub raw)", false, "status=" + r.status + " body=" + JSON.stringify(r.body));
+  }
+}
+// 2b. deterministic New York-date and cent-level merge, including a date-only value
+{
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/state.json")) {
+      return new Response(JSON.stringify({
+        nav_marks: {
+          "***123": [
+            { ts: "2026-11-25", as_of: "2026-11-25", nav: 100, source: "date-only" },
+            { ts: "2026-11-26T02:52:32Z", as_of: "2026-11-26", nav: 99284.77, source: "broker capture" },
+            { ts: "2026-11-26T02:52:32Z", as_of: "2026-11-25", nav: 99284.768, source: "cloud:2026-11-25-eod" },
+            { ts: "2026-11-26T03:30:00Z", as_of: "2026-11-26", nav: 100.01, source: "later different value" },
+          ],
+        },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.endsWith("/data/strategies.json")) return new Response("missing", { status: 404 });
+    return originalFetch(input, init);
+  };
+  try {
+    const r = await call("/state");
+    const marks = r.body.nav_marks?.["***123"] || [];
+    const close = marks.find((m) => Number(m.nav).toFixed(2) === "99284.77");
+    check("fixture keeps a date-only mark on its stated day", marks.some((m) => m.source === "date-only" && m.as_of === "2026-11-25"));
+    check("fixture merges the overnight close and prefers cloud precision", close?.as_of === "2026-11-25"
+      && close.count === 2 && close.nav === 99284.768 && close.source === "cloud:2026-11-25-eod");
+    check("fixture keeps a different same-day value", marks.some((m) => m.nav === 100.01 && m.as_of === "2026-11-25"));
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 }
 // 3. automation without secret → committed export, live=false
@@ -79,7 +116,7 @@ const masked = (s) => /^\*\*\*\d{3}$/.test(String(s || ""));
     check("automation live 200", r.status === 200, "live=" + r.body.live);
     check("automation live is the cloud base", r.body.ok === true && r.body.live === true && /api\/v1\/cloud/.test(String(r.body.source)), r.body.source);
     check("cards come back as cadence, not templates", scheds.length > 0
-      && scheds.every((s) => s.cron && s.timezone && s.window && s.agent && s.id),
+      && scheds.every((s) => s.cron && s.timezone && (s.window || s.ends) && s.agent && s.id),
       scheds.map((s) => `${s.name} · ${s.cron} · ${s.status}`).join(" | "));
     check("no forward-era fields survive", !/trigger_policy|template_id|initial_events_version|source_type/.test(r.text));
     check("sessions state how they arrived", sess.every((s) => !!s.origin), sess.map((s) => s.origin).join(","));

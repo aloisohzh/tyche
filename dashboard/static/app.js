@@ -9,8 +9,54 @@ const ucfirst = (s) => { const t = hy(s).trim(); return t ? t.charAt(0).toUpperC
 // A term with a one-line explanation on hover - the desk is read by people who do not trade for a living.
 const tip = (label, text) => `<span class="tip" data-tip="${esc(text)}">${esc(label)}</span>`;
 
-const VERSION = "0.16.8";
+const VERSION = "0.17.3";
+let drawerReturnFocus = null;
 const CHANGELOG = [
+  {
+    version: "0.17.3", date: "2026-11-28", title: "Closing the version log returns focus safely",
+    items: [
+      "Closing the detail panel now moves keyboard focus back to the button that opened it before the panel is hidden.",
+      "This removes the browser's aria-hidden focus warning. No schedule, card, order or cloud setting changed, and hosted data was not published.",
+    ],
+  },
+  {
+    version: "0.17.2", date: "2026-11-28", title: "Paused timer cards are no longer described as switched on",
+    items: [
+      "The Schedule page now says both timer cards are shown, while the 0/2 switched-on count and each Paused label state the real status.",
+      "No schedule, card, order or cloud setting was changed. Both cards remain paused and hosted data was not published.",
+    ],
+  },
+  {
+    version: "0.17.1", date: "2026-11-28", title: "Corrected fill time now reaches the finished-trade table",
+    items: [
+      "BABA's finished trade now uses the broker-confirmed 11:58:48.975 ET fill time from the appended correction, so the holding time matches the journal.",
+      "The shared trade calculation applies only order.correction rows. A note that merely repeats effective_filled_at cannot change a trade time.",
+      "The final account value, cash, KO holding and strategy totals are unchanged. Both cloud cards stay paused, and hosted data was not published.",
+    ],
+  },
+  {
+    version: "0.17.0", date: "2026-11-28", title: "Final paper close, with the correction kept visible",
+    items: [
+      "The 27 Nov close is recorded: 99,740.83 in total assets, 89,977.83 in cash and 100 KO shares still open under their swing plan.",
+      "The closed-session overview now prefers the verified end-of-day reconciliation over an incomplete same-day broker capture, so the total, cash and KO holding agree with the final record.",
+      "PG, NVDA and the NVDA call were sold for a gain. BABA was also sold, but its small loss is shown separately from the configured PB-004 card.",
+      "BABA's fill time is corrected: the stop was hit at about 11:58 ET. The 20-minute timeout had not ended and the 12:35 flatten deadline was not missed.",
+      "The configured PB-004 card remains 3 winners and +66.39 after modeled fees. The manual BABA trade lost 9.91 after modeled fees.",
+      "The 27 Nov cash check is within the 1.00 tolerance. Exact broker fees are still unavailable, and the separate 25 Nov KO gap of 2.105 remains unresolved.",
+      "Both cloud cards stay paused. This refresh is local only; hosted data was not published.",
+    ],
+  },
+  {
+    version: "0.16.9", date: "2026-11-27", title: "One close, one chart point, evidence saved privately",
+    items: [
+      "The 25 Nov close is no longer shown twice just because New York's evening close happened after midnight UTC.",
+      "The hosted server applies the same New York date cleanup to the public feed, so the fix does not wait for a separate data push.",
+      "The full 25 Nov reconciliation bundle is saved in private Drive. The local and Drive journals still match at 132 events.",
+      "Both trading cards stay paused. No order or scheduled run was started, changed, cancelled or retried.",
+      "Operator action remains: rotate the exposed Telegram and GitHub credentials, then verify them without starting a trading run.",
+      "The 2.11 KO cash and fee gap remains unresolved until broker fee and cash records are available.",
+    ],
+  },
   {
     version: "0.16.8", date: "2026-11-27", title: "The 25 Nov cash check stays unresolved",
     items: [
@@ -618,6 +664,7 @@ function srcLabel(src) {
   const cap = s.match(/^broker capture\s+(\S+)/i);
   if (cap) return "Broker capture";
   if (/^live moomoo/i.test(s)) return "Live from moomoo";
+  if (/^journal eod\.reconcile/i.test(s)) return "Verified close";
   const run = s.match(/^cloud:(\d{4}-\d{2}-\d{2})-?(.*)$/i);
   if (run) {
     // The date follows on the same line, so only the part of the day is named here.
@@ -921,6 +968,7 @@ function crow(key, value, gap = false, chip = "") {
 function openDrawer(cardId) {
   const card = (STATE.cards || []).find((c) => c.id === cardId);
   if (!card) return;
+  drawerReturnFocus = document.activeElement;
   const pos = (currentSnap()?.positions || []).find((p) => p.symbol === card.symbol);
   const status = card.status;
   $("#drawer-title").innerHTML = `
@@ -976,6 +1024,7 @@ function openDrawer(cardId) {
 }
 
 function openChangelog() {
+  drawerReturnFocus = document.activeElement;
   $("#drawer-title").innerHTML = `<div><div class="d-title"><span class="sym">Version log</span></div><div class="d-sub">Every desk update bumps the version - click any release to see what changed.</div></div>`;
   let html = CHANGELOG.map((rel) => `
     <div class="d-section changelog-rel">
@@ -991,9 +1040,12 @@ function openChangelog() {
 }
 
 function closeDrawer() {
+  const returnFocus = drawerReturnFocus;
+  drawerReturnFocus = null;
   $("#drawer").classList.remove("open");
-  $("#drawer").setAttribute("aria-hidden", "true");
   $("#drawer-backdrop").classList.remove("open");
+  if (returnFocus && returnFocus.isConnected) returnFocus.focus();
+  $("#drawer").setAttribute("aria-hidden", "true");
 }
 
 /* ---------------- expectancy ---------------- */
@@ -2205,6 +2257,7 @@ function shortSrc(src) {
   const s = String(src || "");
   if (/^broker capture/i.test(s)) return "Broker capture";
   if (/^live moomoo/i.test(s)) return "Live moomoo";
+  if (/^journal eod\.reconcile/i.test(s)) return "Journal close";
   const cloud = s.match(/^cloud:(\d{4}-\d{2}-\d{2})-([a-z0-9_]+)$/i) || s.match(/^cloud run\s+(\d{4}-\d{2}-\d{2})-([a-z0-9_]+)/i);
   if (cloud) {
     const phase = cloud[2].replace(/_/g, " ").replace(/(\d+)$/, " $1").trim();
@@ -2605,7 +2658,7 @@ function renderCalendar() {
   $("#cal-cron-note").textContent = scheduleRows.length
     ? (byCard.size === 1
       ? "This is the only timer card. The three times come straight from the live card, so what you see here is what will run."
-      : `${byCard.size} timer cards are switched on. Each one is shown with its own wake-up times, read from the live card.`)
+      : `${byCard.size} timer cards are shown. Each one is shown with its own wake-up times, read from the live card.`)
     : "The live cards could not be read, so this shows the schedule as it was when the data was last published.";
 
   const wl = cal.watchlist;
