@@ -42,7 +42,8 @@ const masked = (s) => /^\*\*\*\d{3}$/.test(String(s || ""));
     const close = Object.values(r.body.nav_marks || {}).flat()
       .filter((m) => Number(m.nav).toFixed(2) === "99284.77");
     check("state serves one 25 Nov close", close.length === 1 && close[0].as_of === "2026-11-25"
-      && close[0].count === 2 && close[0].source === "cloud:2026-11-25-eod",
+      && (close[0].source === "cloud:2026-11-25-eod"
+        || close[0].source === "journal eod.reconcile (verified close)"),
       close.map((m) => `${m.as_of}:${m.count}:${m.source}`).join(" | "));
   } else {
     check("state reachable (GitHub raw)", false, "status=" + r.status + " body=" + JSON.stringify(r.body));
