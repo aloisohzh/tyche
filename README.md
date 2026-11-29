@@ -1,49 +1,28 @@
 # tyche
 
-A strategy-agnostic paper-trading platform for the **Moomoo x Qoder AI Agent Paper Trading Challenge**.
+A strategy-agnostic paper-trading desk for the **Moomoo x Qoder AI Agent Paper Trading Challenge**.
 
-tyche splits trading into two layers. The strategy layer turns market data
-into target weights and order intents; v0.1 ships a regime-aware,
-volatility-targeted ETF rotation as the reference strategy. The platform layer
-is strategy-independent: a deterministic Python core owns data, order
-construction, risk, and execution. An LLM (Qoder Cloud Agent) sits on the
-perimeter: it synthesizes research, critiques plans before execution, and
-writes the daily narrative. The LLM never sizes or submits an order.
+tyche splits trading into two layers. The strategy layer turns market data into target weights and
+order intents for ETF rotation, tactical stocks, long options, and intraday scalps. The platform layer
+is strategy-independent: a deterministic Python core owns data, order construction, risk, and local
+execution. Qoder Cloud Agents synthesize research, critique plans, and carry the executor's exact
+kernel-approved order list to the paper broker. They do not size orders or change their terms.
 
-> Paper trading only. The agent refuses live accounts by policy and is not
-> investment advice.
+> Paper trading only. The agent refuses live accounts by policy and is not investment advice.
 
-> **Current state (21 Nov 2026):** the paper desk is running end to end - deterministic kernel, MCP
-> execution behind the paper-only allowlist, hash-chained journal, Telegram sentinel, four Qoder Cloud
-> Agents authored on the Managed plane (coordinator v34, researcher v19, executor v19, risk auditor v12,
-> both scheduled desk cards pinned to v34), a propose-and-arm exit card, and a Level 0 protection tick that
-> nothing schedules yet. 616 tests pass. Procedures live in three role skills the prompts point at instead
-> of restating, so the prompts keep permissions and hard rules; what lives on which plane, and why a
-> Forward template is no longer an authoring surface, is itemised in
-> [docs/agent-engineering.md](docs/agent-engineering.md). The 08:05 premarket fire also
-> runs the alert-only NYSE drift check (`tyche calendar-check`), so the pinned trading calendar is compared
-> with what the exchange publishes instead of assumed; a diff reaches the operator digest, never a config
-> edit. What is real, partial
-> and planned is itemised in the [refinement audit](docs/reviews/2026-11-20-platform-refinement-audit.md)
-> and the [playbook roster](playbook/INDEX.yaml); the live rules are in
-> [docs/agent-rules.md](docs/agent-rules.md). Known open defects are tracked as lessons, not hidden:
-> the stale caps L-033 recorded are out of the auditor, desk and researcher prompts as of 21 Nov, applied by
-> [archive/repin_stale_caps.py](archive/repin_stale_caps.py), which also found that a recompile can
-> materialise a template grant the running pin never had (L-046) and that a filtered roster rebuild can drop
-> the advisor row (L-045) - both writers are archived now, and
-> [tests/test_forward_fence.py](tests/test_forward_fence.py) fails if anything under `scripts/` goes back to
-> authoring a template. The eight Forward schedules those writers used to drive were archived on 21 Nov, one
-> reviewed POST each with the Managed projection re-read after every call; they still report `paused` with
-> `archived_at`, so no prompt had to change, and the default Forward schedule list is now empty. The four
-> templates stay untouched - archiving one is a template write. The desk's own Orchestration panel reads the
-> plane the runs happen on - the Managed cards and sessions through `scripts/cloud_api.py`, each row reduced to
-> a whitelist before it reaches the browser - so nothing in the running code enumerates the archived base any
-> more, and the Strategy view's cadence table is drawn from each card's own cron rather than the retired
-> six-run hourly model; the hosted Sites Function is the last Forward reader left, tracked as PRD §7 item 14. The
-> `rules.refrozen` writer L-035 asked for
-> landed the same day and registered all four hashable lanes. Every lane's rules hash is now
-> computable and asserted in CI (L-036, L-037 closed 20 Nov 2026). DESIGN.md is the v0.1 baseline,
-> partially superseded.
+> **Current state (29 Nov 2026):** Tyche is an operator-supervised paper-trading desk. Four Managed
+> cloud agents support research, critique, and exact-list paper execution. The desk supports standing
+> approvals, Telegram proposal approval, direct approved exits, manual-order receipt repair, and
+> pre-armed sell-only exit notes. A local dashboard and a private hosted site show positions, orders,
+> runs, strategy scores, and schedule state. Both cloud cards are **paused**, so no scheduled cloud
+> trading is live.
+>
+> The latest verified close is 27 Nov: **$99,740.83** total assets, **$89,977.83** cash, and **100 KO
+> shares** still open under their swing plan. The test suite collects **923 tests**; on 29 Nov, 921
+> passed and two failed. The failures and other open limits are listed under [Known limits](#known-limits).
+> Status history and detailed open work are recorded in the [product changelog](documentation/CHANGELOG.md),
+> [PRD](documentation/PRD.md), [playbook roster](playbook/INDEX.yaml), and
+> [risk card](docs/risk-card.md).
 
 ## Why this design
 
@@ -65,13 +44,23 @@ built for those weights:
 
 ## Strategies
 
-tyche is built around a strategy layer rather than a single trading idea. A
-strategy reads price history plus YAML configuration and emits target weights
-and order intents; everything downstream is shared.
+tyche is built around a strategy layer rather than a single trading idea. A strategy reads market data
+plus YAML configuration and emits target weights and order intents; everything downstream is shared.
+The current roster is in [playbook/README.md](playbook/README.md) and [playbook/INDEX.yaml](playbook/INDEX.yaml).
 
-- **Reference strategy (v0.1)**: regime-aware, volatility-targeted rotation
-  across a configurable ETF universe. Parameters live in
-  `config/strategies/pb-001.yaml` and `config/universe.yaml`.
+| Lane | What it does | Current state |
+| --- | --- | --- |
+| **PB-001** | Regime-aware, volatility-targeted rotation across 11 ETFs | Live ballast lane, capped at 25% |
+| **PB-002** | Long tactical stocks with swing holds, stops, targets, and resting entries | Live, unvalidated; 25% lane cap and 20% per-name cap |
+| **PB-003** | One standard long call or put on a tactical name | Experimental paper test; one round-trip completed, authorized entry window ended 27 Nov |
+| **PB-004** | Intraday momentum scalps on AMD, AVGO, MU, and SMH | Enabled through 30 Nov; 15-minute checks, no overnight holds |
+| **PB-005** | Defined-risk option vertical | Parked; spreads conflict with the single-leg-only policy |
+| **PB-006** | Sector rotation heat | Planned; no code, config, or backtest yet |
+| **PB-007** | Fibonacci pullback | Disabled after a failed backtest |
+
+No strategy is validated. The rotation is low-volatility ballast, not a claim of edge. The first option
+trade proves the plumbing, not profitability.
+
 - **Adding a strategy**: one playbook md, one `config/strategies/pb-xxx.yaml`
   (id, enabled, parameters - the thesis link goes in `playbook/INDEX.yaml`, never in the frozen
   file), and one module registered in `src/tyche/strategies/` keeping `OrderIntent` as the output, so
@@ -109,13 +98,21 @@ blocked orders, and appends a hash-chained event to `journal/events.jsonl`.
 | `tyche fetch [symbols...]` | Fetch daily closes through `moomoo kline` |
 | `tyche plan --prices ... [--as-of ...] [--account ...]` | Compute targets, build orders, run risk kernel |
 | `tyche execute --plan ... --account-id SIM-... [--yes]` | Re-validate and submit approved paper orders |
+| `tyche cycle --dir ... [--record]` | Run the whole paper cycle from saved broker reads; dry-run unless `--record` |
+| `tyche exit-now ...` | Submit an operator-approved same-day exit under the kernel's checks |
+| `tyche record-order <event-json>` | Journal a hand-entered broker order with its setup fingerprint |
+| `tyche sync-receipts --orders ... [--record]` | Repair the journal from the broker's order list; dry-run by default |
+| `tyche propose-envelope --account ...` | Draft a same-day, sell-only exit note for the operator to arm |
+| `tyche approve-telegram <proposals.json>` | Journal numbered Telegram approvals with their exact order blocks |
 | `tyche accounts` | List simulated Moomoo accounts |
 | `tyche quote US.SPY US.QQQ` | Read-only quotes through the Moomoo CLI |
 | `tyche journal-verify` | Verify the audit journal hash chain |
 | `tyche halt-status --json` | Report the effective kill-switch state across both flags |
 | `tyche strategies [--json]` | Show which playbook lanes are live, what decides each one, and its frozen rules hash |
 | `tyche rules-freeze [--record --reason "..."]` | Freeze provenance: compare each lane's rules bytes, the hash its playbook declares and the hash the journal last holds. Check-only without `--record`; a lane whose document disagrees blocks the whole run; exit `1` is drift, `2` could not judge ([ADR 0014](docs/adr/0014-per-strategy-isolation.md)) |
+| `tyche calendar-check` | Compare the pinned NYSE calendar with the exchange page and alert on drift |
 | `tyche monitor tick --quotes ... --journal ... [--record]` | Level 0 protection check: read a book, a quote file and the journal, then journal `monitor.breach` / `.clear` / `.heartbeat`. Writes nothing without `--record` and never submits anything ([runbook](docs/runbooks/intraday-protection-monitor.md)) |
+| `tyche expectancy` | Report fee-net trade expectancy and unattributed fills from the journal |
 | `tyche performance report [--journal ...] [--feed ...] [--prices ...] [--out ...]` | Fee-net performance pack from the record: daily marks against a SPY buy-and-hold baseline, vol, Sharpe (with n), max drawdown, orders vs the 200 cap, rejection log, modelled fees vs cash. Deterministic; verifies the chain first ([docs/performance](docs/performance/README.md)) |
 | `python dashboard/server.py` | Local operator desk on <http://127.0.0.1:8765> (loopback only, no auth) |
 
@@ -150,12 +147,18 @@ runs/  journal/  plans/  reports/    runtime evidence and scratch, gitignored
 - Only paper accounts are accepted. The guard is an **allowlist** conjunction: `env == paper`,
   id in `account_allowlist` (real ids injected from vault/env, never committed), and for non-demo
   sources `account_type ∈ {1,2}` ∧ `market_id == 100` verified against the sim account list.
-- Shorting is disabled and oversells are rejected.
+- Long only. Shorting, oversells, and option spreads are rejected.
 - Hard caps: 95% gross, 40% per position (target ≤38%), 100 positions, 5% minimum cash, 30% per order,
   $1.00 minimum price. Internal order budget is 120/day (competition ceiling 200).
+- Strategy caps: PB-001 25%; PB-002 25% per lane and 20% per name; PB-004 5% notional per trade;
+  PB-003 1.5% of NAV in premium per trade and 5% aggregate premium.
+- Freshness: quotes and account snapshots must be at most 15 minutes old, a reserved order must be
+  submitted within 10 minutes, and NAV must reconcile within 0.5%.
 - Drawdown control: 4% soft (buy quantities halved), 6% hard (buys blocked).
 - Daily loss limit 2.5%; daily turnover 300% of NAV on the buy side.
 - Every verdict, plan, and execution is appended to the audit journal.
+- The paper broker supports Limit and Market DAY orders only. Protective stops are synthetic, and a
+  swing exit must be re-armed at the first run of each session.
 
 Product scope, per-capability status and the open defect list are in [documentation/PRD.md](documentation/PRD.md); how the system is wired is in [documentation/architecture.md](documentation/architecture.md).
 
@@ -165,16 +168,42 @@ for setup and the daily runbook. [DESIGN.md](DESIGN.md) is the v0.1 baseline.
 
 ## Status
 
-- [x] Config-driven universe, strategy, and risk policy
-- [x] Strategy layer isolated from the shared risk, execution, and journal pipeline
-- [x] Signals, regime detection, volatility targeting, sleeve allocation
+- [x] Config-driven universe, strategy switches, and risk policy
+- [x] Four paper-trading lanes: ETF rotation, tactical stocks, long options, and intraday scalps
+- [x] Signals, regime detection, volatility targeting, sleeve allocation, and swing holds
 - [x] Risk kernel with tests for every invariant
-- [x] Moomoo CLI adapter and in-memory paper broker
+- [x] Moomoo CLI adapter, MCP execution path, and in-memory paper broker
 - [x] Trade plans (JSON + Markdown) and hash-chained journal
 - [x] Synthetic demo data and end-to-end test
 - [x] Order execution with pre-flight revalidation and receipts
-- [x] Price fetch through `moomoo kline`
-- [x] Cloud Agent prompt templates and deployment spec
-- [x] Cloud Agent roster deployed and pinned (desk, researcher, executor, risk auditor)
+- [x] Four Managed cloud agents and two deployed cloud cards (currently paused)
+- [x] Standing approvals, Telegram proposal approval, direct exits, and manual receipt repair
+- [x] Pre-armed sell-only exit notes and a Level 0 protection tick (not scheduled)
+- [x] Local operator dashboard and private hosted site
+- [x] Fee-net performance, expectancy, strategy scores, and broker reconciliation reports
+- [ ] Scheduled protection monitoring and broker-native stops or GTC orders
 - [ ] Backtest harness with costs and walk-forward validation
-- [ ] Strategy protocol and strategy-agnostic plan schema
+- [ ] General strategy protocol, plug-in registry, and strategy-agnostic plan schema
+- [ ] PB-006 sector rotation implementation
+
+## Known limits
+
+- **No strategy is validated.** PB-003 completed one option round-trip as a plumbing check. PB-004's
+  authorized window ends 30 Nov. PB-007 is disabled after a failed backtest.
+- **No scheduled cloud trading is live.** Both cloud cards are paused. Their last scheduled runs were
+  on 24 Nov, and the final desk attempt failed because no cloud credit was available.
+- **Protection is synthetic.** The broker has no stop or GTC order. A resting take-profit locks its lot,
+  PB-001's computed stop is not journaled, and PB-004's 15-minute checks can overshoot a stop between runs.
+  See [docs/risk-card.md](docs/risk-card.md) and the
+  [protection runbook](docs/runbooks/intraday-protection-monitor.md).
+- **One cash and fee gap remains.** The 25 Nov reconciliation has an unresolved **2.105** residual.
+  Exact broker fees are unavailable, so the report does not call that day reconciled. Evidence is in
+  [docs/performance/2026-11-25-eod/reconcile.json](docs/performance/2026-11-25-eod/reconcile.json).
+- **Hosted verification is incomplete.** The private site is published, but signed-in runtime controls
+  still need an operator browser check, and its fallback feed can be stale.
+- **Two tests fail.** The full suite collected 923 tests on 29 Nov: 921 passed and two failed. The open
+  failures are a Windows path-separator assertion in
+  [tests/test_cycle.py](tests/test_cycle.py) and a legacy option-fill attribution assertion in
+  [tests/test_tactical.py](tests/test_tactical.py).
+- **Some detailed docs lag the code.** The [PRD](documentation/PRD.md) still has known roster and version
+  drift. The [changelog](documentation/CHANGELOG.md) and current config files record the newer state.
